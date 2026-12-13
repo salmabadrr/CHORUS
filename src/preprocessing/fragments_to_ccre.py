@@ -9,7 +9,7 @@ Steps, one short function each:
   4. QC and save         count cCREs per cell, drop poor cells, then TF-IDF and tokenize (EpiAgent)
 
 Run inside the WSL environment that has bedtools, for example:
-  python fragments_to_ccre.py --fragments FRAG.tsv.gz --rna-h5 RNA.h5 --ccre CCRE.bed \
+  python fragments_to_ccre.py --fragments FRAG.tsv.gz --labels dogmaplex_cell_labels.csv.gz --ccre CCRE.bed \
       --epiagent-dir EPIAGENT_REPO --out OUT_DIR --library 01
 """
 import argparse
@@ -27,6 +27,15 @@ def get_cell_barcodes(rna_h5):
     """Barcodes of cells that cellranger-arc kept (they passed both RNA and ATAC calling)."""
     with h5py.File(rna_h5, "r") as f:
         return [b.decode() for b in f["matrix/barcodes"][:]]
+
+
+def get_labelled_barcodes(labels_csv, library):
+    """Barcodes of the cells the DOGMA-plex authors kept for this library (no RNA file needed)."""
+    import pandas as pd
+    lab = pd.read_csv(labels_csv, usecols=["obs_name", "library"])
+    lab = lab[lab["library"] == f"DP_{int(library)}"]
+    bare = lab["obs_name"].str.split("#").str[1].str.rsplit("-", n=1).str[0]
+    return [b + "-1" for b in bare]                # fragment files write barcodes as ACGT...-1
 
 
 def split_fragments(fragments_gz, barcodes, group_size, tmp_dir):
@@ -60,7 +69,8 @@ def build_group_matrix(group_bed, ccre_bed):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--fragments", required=True, help="10x fragments .tsv.gz")
-    p.add_argument("--rna-h5", required=True, help="filtered_feature_bc_matrix.h5 of the same library")
+    p.add_argument("--rna-h5", help="filtered_feature_bc_matrix.h5 of the same library (all called cells)")
+    p.add_argument("--labels", help="dogmaplex_cell_labels.csv.gz: use the authors' cells instead of an RNA file")
     p.add_argument("--ccre", required=True, help="EpiAgent data/cCRE.bed (hg38)")
     p.add_argument("--epiagent-dir", required=True, help="folder of the cloned EpiAgent repo")
     p.add_argument("--out", required=True, help="output folder")
@@ -78,7 +88,12 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     tmp_dir = os.path.join(args.out, f"tmp_{args.library}")
 
-    barcodes = get_cell_barcodes(args.rna_h5)
+    if args.labels:
+        barcodes = get_labelled_barcodes(args.labels, args.library)
+    elif args.rna_h5:
+        barcodes = get_cell_barcodes(args.rna_h5)
+    else:
+        sys.exit("give --labels (authors' cells) or --rna-h5 (all called cells)")
     if args.max_cells:
         barcodes = barcodes[: args.max_cells]
     print(f"library {args.library}: {len(barcodes)} called cells")
