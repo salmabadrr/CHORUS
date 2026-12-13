@@ -1,5 +1,7 @@
 # CHORUS: Fusing Chromatin and Transcriptome Foundation Models to Predict Single-Cell Drug Response
 
+**CHORUS** stands for **CH**romatin-c**o**nditioned drug **R**esponSe.
+
 Predicting single-cell drug response from a cell's chromatin accessibility and transcriptome, using paired RNA + ATAC data. The question is whether chromatin state, as context, improves prediction of the post-treatment cell.
 
 ## Architecture
