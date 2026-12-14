@@ -26,9 +26,10 @@ A subset of a public paired RNA + ATAC drug-perturbation screen is used for deve
 ## Repository
 
 ```
-configs/   paths and parameters
-src/       preprocessing, models, training, evaluation
-docs/      notes and results
+src/preprocessing/   download, cell selection and ATAC tokenization scripts (current)
+src/                 models, training, evaluation (planned)
+configs/             paths and parameters (planned)
+docs/                notes and results (planned)
 ```
 
 Raw data is kept outside the repository.
