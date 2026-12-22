@@ -1,0 +1,27 @@
+# Results and run outputs — regenerable, and some are large.
+# Keep them on the workstation; they are reproducible from scripts/.
+results/
+
+# Session logs — working notes, not part of the project record.
+sessions/
+
+# Data: never commit tokens, embeddings or checkpoints.
+*.npy
+*.pth
+*.h5ad
+training/
+pretrained_EpiAgent.pth
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Private working notes — kept locally, not published.
+docs/private/

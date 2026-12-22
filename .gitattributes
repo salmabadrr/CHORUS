@@ -1,0 +1,7 @@
+* text=auto eol=lf
+
+# Never let git rewrite bytes in data or model files.
+*.npy binary
+*.pth binary
+*.gz  binary
+*.png binary
