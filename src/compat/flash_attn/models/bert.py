@@ -45,11 +45,18 @@ never materialises that matrix, and its memory-efficient backend runs on
 Turing. This is the only mathematical difference, and it is a difference in
 how the result is computed, not in what the result is.
 
-STATUS: written from reading flash-attn v2.5.8 source. NOT YET RUN -- there is
-no GPU or PyTorch on the laptop this was written on. Test it before trusting it.
-"""
+STATUS: written from reading flash-attn v2.5.8 source, then verified against the
+real weights. check_against_checkpoint() on pretrained_EpiAgent.pth reports
+216/216 encoder tensors matching by name and shape (18 layers x 12 tensors:
+Wqkv, out_proj, fc1, fc2, norm1, norm2, each with weight and bias) -- 0 missing,
+0 unexpected, 0 shape mismatches, so the weights load with strict=True. This
+file has since produced every zero-shot embedding in results/.
 
-import math
+That check covers names and shapes only. It cannot see the post-norm ordering,
+the qkv axis order or the GELU variant, because those have no parameters to
+compare; they were verified by reading flash-attn's source and by the
+embeddings behaving sensibly downstream.
+"""
 
 import torch
 import torch.nn as nn

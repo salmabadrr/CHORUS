@@ -21,7 +21,13 @@ Drug + dose  ──► Uni-Mol embedding ─────────┘
 
 ## Data
 
-A subset of a public paired RNA + ATAC drug-perturbation screen is used for development. It will be extended later.
+DOGMA-plex (GEO accession GSE309834), a public single-cell drug-perturbation
+screen.
+
+After preprocessing, the ATAC side gives **297,448 cells** across 28 libraries
+and 2 donors, covering **289 compounds at 4 doses** (1,092 compound x dose
+combinations). Treatment arms: 287,323 treated cells (96.6%), 5,570 Vehicle
+controls (1.9%) and 4,555 unstimulated controls (1.5%).
 
 ## Repository
 
