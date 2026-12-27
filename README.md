@@ -38,4 +38,4 @@ configs/             paths and parameters (planned)
 docs/                notes and results (planned)
 ```
 
-Raw data is kept outside the repository. hhhh
+Raw data is kept outside the repository. 
