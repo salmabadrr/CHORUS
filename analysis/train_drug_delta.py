@@ -98,6 +98,29 @@ def read_split(path):
     return dict(zip(df[ccol], df[scol]))
 
 
+class PCA:
+    """Plain PCA, fitted on the TRAINING rows only.
+
+    Fitting on train alone matters. If the test compounds helped choose the
+    axes, they would not really be held out any more.
+    """
+
+    def __init__(self, x, k):
+        self.mean = x.mean(axis=0, keepdims=True)
+        # SVD of the centred data. The rows of Vt are the principal axes,
+        # ordered by how much of the spread each one explains.
+        _, sv, vt = np.linalg.svd(x - self.mean, full_matrices=False)
+        self.axes = vt[:k]
+        var = sv ** 2
+        self.kept = float(var[:k].sum() / var.sum())
+
+    def to_small(self, x):
+        return (x - self.mean) @ self.axes.T
+
+    def to_full(self, z):
+        return z @ self.axes + self.mean
+
+
 def row_correlation(pred, true):
     """Pearson r per condition, then the mean. One number per held-out row."""
     out = []
@@ -127,6 +150,9 @@ def main():
                     help="pulls the weights toward zero; another brake on overfitting")
     ap.add_argument("--patience", type=int, default=25,
                     help="stop after this many epochs with no improvement on val")
+    ap.add_argument("--compact", type=int, default=0, metavar="K",
+                    help="squeeze both sides to K dimensions with PCA before "
+                         "fitting, which cuts the parameter count enormously")
     ap.add_argument("--seeds", type=int, default=5,
                     help="reruns with different inits, as in test 6")
     args = ap.parse_args()
@@ -174,11 +200,50 @@ def main():
                             len(yte), axis=0)
     base = report("mean effect", mean_effect, yte.numpy())
 
+    # --------------------------------------------------------------
+    # Optional: squeeze both sides down with PCA.
+    #
+    # 264,704 parameters fitted to 1,749 examples is about 150 parameters
+    # per example, which is far too much freedom. But the information was
+    # never 512-dimensional: there are only 231 distinct training compounds,
+    # and drugs move chromatin along a handful of shared axes. Keeping K
+    # components on each side throws away very little and takes the model
+    # from 264,704 parameters to under a thousand.
+    # --------------------------------------------------------------
+    pca_y = None
+    if args.compact:
+        k = args.compact
+        pca_x = PCA(xtr[:, :dc.EMBED_DIM].numpy(), k)
+        pca_y = PCA(ytr.numpy(), k)
+
+        def squeeze_x(x):
+            small = pca_x.to_small(x[:, :dc.EMBED_DIM].numpy())
+            dose = x[:, dc.EMBED_DIM:].numpy()
+            return torch.from_numpy(
+                np.hstack([small, dose]).astype(np.float32))
+
+        yte_full = yte.numpy()
+        xtr, xval, xte = squeeze_x(xtr), squeeze_x(xval), squeeze_x(xte)
+        ytr = torch.from_numpy(pca_y.to_small(ytr.numpy()).astype(np.float32))
+        yval = torch.from_numpy(pca_y.to_small(yval.numpy()).astype(np.float32))
+
+        n_par = (k + 1) * k + k
+        print(f"\nCOMPACT  {k} components each side, {n_par:,} parameters "
+              f"(was {sum(p.numel() for p in dc.DrugConditioner().parameters()):,})")
+        print(f"  the drug axes keep {pca_x.kept:>5.1%} of the compound spread")
+        print(f"  the effect axes keep {pca_y.kept:>5.1%} of the response spread")
+        # Nothing predicted through these axes can beat this: it is what you
+        # get by squeezing the TRUE answers through them and back.
+        report("ceiling", pca_y.to_full(pca_y.to_small(yte_full)), yte_full)
+
     print(f"\nMODEL  ({args.seeds} seeds, early stopping on {len(yval)} val conditions)")
     scores, stops = [], []
     for seed in range(args.seeds):
         torch.manual_seed(seed)
-        model = dc.DrugConditioner(seed=seed)
+        if args.compact:
+            model = torch.nn.Linear(args.compact + 1, args.compact)
+        else:
+            model = dc.DrugConditioner(seed=seed)
         opt = torch.optim.Adam(model.parameters(), lr=args.lr,
                                weight_decay=args.weight_decay)
 
@@ -204,7 +269,10 @@ def main():
         stops.append(best_epoch)
         with torch.no_grad():
             pred = model(xte).numpy()
-        scores.append(report(f"seed {seed} (ep {best_epoch:>3})", pred, yte.numpy()))
+        truth = yte.numpy()
+        if pca_y is not None:
+            pred, truth = pca_y.to_full(pred), yte_full
+        scores.append(report(f"seed {seed} (ep {best_epoch:>3})", pred, truth))
 
     scores = np.array(scores)
     print(f"\n  best epoch was {int(np.mean(stops))} on average "
