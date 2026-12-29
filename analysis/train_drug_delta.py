@@ -1,0 +1,201 @@
+"""Does knowing WHICH drug was applied help predict what a cell becomes?
+
+One experiment, one number, with two baselines to make the number honest.
+
+THE SETUP
+---------
+We never see the same cell before and after a drug, so there is nothing to
+predict cell by cell. We work per CONDITION instead: a condition is one
+(compound, dose, donor). For each condition we take
+
+    delta = mean(treated embeddings) - mean(control embeddings)
+
+the average direction the drug moved cells in the 512-d embedding space.
+Controls are the Vehicle cells of the SAME donor, so donor differences
+cancel out of the subtraction.
+
+The model is the drug conditioner: 513 numbers in (512 Uni-Mol + 1 dose),
+512 out. It is asked to produce that delta from the drug alone.
+
+WHY TWO BASELINES
+-----------------
+A number on its own proves nothing. Two things must be beaten:
+
+  no change     predict a delta of zero. If the drug does nothing
+                measurable, this is unbeatable and we learn that.
+  mean effect   predict the SAME average delta for every drug, computed
+                from the training compounds. This is the one that matters:
+                it beats the model unless the model is really using the
+                identity of the compound rather than just learning that
+                "drugs move cells in roughly this direction".
+
+Compounds are held out, so no test compound is ever seen in training.
+
+    ~/anaconda3/bin/python analysis/train_drug_delta.py \
+        --run results/zeroshot_random_50k \
+        --split /path/to/exp2_dogma_compounds_compounds.csv
+"""
+
+import argparse
+import os
+import sys
+
+import numpy as np
+import pandas as pd
+import torch
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "src"))
+
+import drug_conditioning as dc
+
+CONTROL = "Vehicle"
+EXCLUDE = "No stim"
+
+
+def load_run(run_dir):
+    emb = np.load(os.path.join(run_dir, "embeddings.npy"))
+    meta = pd.read_csv(os.path.join(run_dir, "metadata.csv"))
+    meta["compound"] = meta["compound"].astype(str).str.strip()
+    if len(meta) != len(emb):
+        raise ValueError(f"{len(emb)} embeddings but {len(meta)} metadata rows")
+    return emb, meta
+
+
+def build_deltas(emb, meta):
+    """One row per (compound, dose, donor): the mean shift from its controls."""
+    control_mean = {}
+    for donor, grp in meta[meta.compound == CONTROL].groupby("donor"):
+        control_mean[donor] = emb[grp.index.to_numpy()].mean(axis=0)
+    if not control_mean:
+        raise ValueError("no Vehicle cells in this run")
+
+    rows = []
+    treated = meta[(meta.compound != CONTROL) & (meta.compound != EXCLUDE)]
+    for (compound, dose, donor), grp in treated.groupby(
+            ["compound", "dose", "donor"]):
+        if donor not in control_mean:
+            continue
+        idx = grp.index.to_numpy()
+        rows.append({
+            "compound": compound,
+            "dose": dose,
+            "donor": donor,
+            "n_cells": len(idx),
+            "delta": emb[idx].mean(axis=0) - control_mean[donor],
+        })
+    return pd.DataFrame(rows)
+
+
+def read_split(path):
+    df = pd.read_csv(path)
+    ccol = next(c for c in df.columns
+                if str(c).strip().lower() in ("drug", "compound"))
+    scol = next(c for c in df.columns
+                if str(c).strip().lower() in ("subset", "split"))
+    df[ccol] = df[ccol].astype(str).str.strip()
+    df[scol] = df[scol].astype(str).str.strip().str.lower()
+    return dict(zip(df[ccol], df[scol]))
+
+
+def row_correlation(pred, true):
+    """Pearson r per condition, then the mean. One number per held-out row."""
+    out = []
+    for p, t in zip(pred, true):
+        if p.std() < 1e-12 or t.std() < 1e-12:
+            out.append(0.0)
+        else:
+            out.append(float(np.corrcoef(p, t)[0, 1]))
+    return np.array(out)
+
+
+def report(name, pred, true):
+    r = row_correlation(pred, true)
+    mse = float(((pred - true) ** 2).mean())
+    print(f"  {name:<14} r = {r.mean():+.4f} +/- {r.std():.4f}    MSE {mse:.4f}")
+    return r.mean()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", required=True, help="a results/zeroshot_* directory")
+    ap.add_argument("--split", required=True, help="the split CSV")
+    ap.add_argument("--epochs", type=int, default=400)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--seeds", type=int, default=5,
+                    help="reruns with different inits, as in test 6")
+    args = ap.parse_args()
+
+    emb, meta = load_run(args.run)
+    print(f"{len(emb)} cells, {emb.shape[1]} dims, "
+          f"{meta.compound.nunique()} compound labels")
+
+    deltas = build_deltas(emb, meta)
+    print(f"{len(deltas)} conditions (compound x dose x donor), "
+          f"{deltas.n_cells.min()}-{deltas.n_cells.max()} cells each")
+
+    split = read_split(args.split)
+    deltas["subset"] = deltas.compound.map(split)
+    unknown = deltas[deltas.subset.isna()].compound.unique()
+    if len(unknown):
+        print(f"  {len(unknown)} compounds not in the split file, dropped")
+    deltas = deltas.dropna(subset=["subset"])
+
+    table = dc.load_drug_table()
+    deltas = deltas[deltas.compound.isin(table.index)]
+    for s in ("train", "val", "test"):
+        n = (deltas.subset == s).sum()
+        print(f"  {s:<6} {n:>4} conditions")
+
+    def tensors(subset):
+        d = deltas[deltas.subset == subset]
+        x = dc.lookup_drugs(table, d.compound.tolist(), d.dose.tolist())
+        y = torch.from_numpy(np.stack(d.delta.to_numpy()).astype(np.float32))
+        return x, y
+
+    xtr, ytr = tensors("train")
+    xte, yte = tensors("test")
+    if len(yte) == 0:
+        raise SystemExit("no test conditions; check the split file")
+
+    print(f"\nheld-out test conditions: {len(yte)}")
+    print("\nBASELINES")
+    zero = np.zeros_like(yte.numpy())
+    report("no change", zero, yte.numpy())
+    mean_effect = np.repeat(ytr.numpy().mean(axis=0, keepdims=True),
+                            len(yte), axis=0)
+    base = report("mean effect", mean_effect, yte.numpy())
+
+    print(f"\nMODEL  ({args.seeds} seeds)")
+    scores = []
+    for seed in range(args.seeds):
+        torch.manual_seed(seed)
+        model = dc.DrugConditioner(seed=seed)
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        for _ in range(args.epochs):
+            opt.zero_grad()
+            loss = torch.nn.functional.mse_loss(model(xtr), ytr)
+            loss.backward()
+            opt.step()
+        with torch.no_grad():
+            pred = model(xte).numpy()
+        scores.append(report(f"seed {seed}", pred, yte.numpy()))
+
+    scores = np.array(scores)
+    print("\n" + "=" * 62)
+    print(f"  model        r = {scores.mean():+.4f} +/- {scores.std():.4f}")
+    print(f"  mean effect  r = {base:+.4f}")
+    gap = scores.mean() - base
+    print(f"  difference   {gap:+.4f}")
+    print()
+    if gap > 0.02:
+        print("  The compound identity helps: the model beats a single average")
+        print("  effect applied to every drug.")
+    else:
+        print("  The compound identity does NOT help yet. The model is no better")
+        print("  than predicting the same average effect for every drug.")
+    print("=" * 62)
+
+
+if __name__ == "__main__":
+    main()
