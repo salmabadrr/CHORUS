@@ -137,7 +137,7 @@ def build_model():
 
 
 @torch.no_grad()
-def predict(model, batch_ids, decoder_w, decoder_b, drug_vec=None):
+def predict(model, batch_ids, decoder_w, decoder_b, drug_vec=None, gate=None):
     """One forward pass, optionally with the drug in the [CLS] slot.
 
     This repeats EpiAgent.forward by hand because we need to reach inside and
@@ -151,7 +151,16 @@ def predict(model, batch_ids, decoder_w, decoder_b, drug_vec=None):
     if drug_vec is not None:
         # Replace the [CLS] slot, exactly as EpiAgent_PT does. The rank
         # embedding for position 0 is still added on top afterwards.
-        ccre[:, 0, :] = drug_vec.to(ccre.dtype)
+        #
+        # With a gate (dc.DrugGate), the slot becomes a mix of [CLS] and the
+        # drug instead. gate=None keeps the original behaviour exactly, so
+        # every result produced before gates existed still reproduces.
+        if gate is None:
+            ccre[:, 0, :] = drug_vec.to(ccre.dtype)
+        else:
+            if drug_vec.dim() == 1:
+                drug_vec = drug_vec.unsqueeze(0).expand(ccre.shape[0], -1)
+            ccre[:, 0, :] = gate(ccre[:, 0, :].clone(), drug_vec)
 
     rank_idx = torch.arange(ids.shape[1], device=ids.device).unsqueeze(0).expand_as(ids)
     h = model.EpiAgent_transformer(ccre + model.rank_embedding(rank_idx),

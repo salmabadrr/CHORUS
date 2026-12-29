@@ -257,7 +257,140 @@ class DrugConditioner(nn.Module):
         return self.norm(self.proj(drug_input))
 
 
-def forward_with_drug(model, input_ids, drug_vec, return_transformer_output=True):
+class DrugGate(nn.Module):
+    """How much of the drug vector actually reaches position 0.
+
+    WHY THIS EXISTS
+    ---------------
+    Substituting an untrained vector into [CLS] measurably damages the model:
+    -0.0161 correlation across 208 held-out conditions, worse in 92% of them
+    (results/predict_treated.csv, 29 Dec). The drug vector is not neutral at
+    initialisation, it is harmful, so training starts in a hole and the first
+    thing it has to do is climb back out.
+
+    A gate that starts CLOSED removes the hole. At initialisation the slot
+    holds EpiAgent's own [CLS] and nothing else, so the conditioned model is
+    identical to the unconditioned one and the floor is exactly 0.00 rather
+    than -0.0161. Training opens the gate only if the drug earns it.
+
+    This is Flamingo's trick: gated cross-attention with a tanh gate whose
+    scalar starts at 0, so the frozen language model is untouched at step 0
+    (arXiv 2204.14198). ControlNet's zero convolutions and LoRA's zero-
+    initialised B matrix are the same idea.
+
+    THE GATE DOES NOT REPLACE THE CONDITIONER. It scales its output. The
+    Linear still has to learn the Uni-Mol -> EpiAgent mapping; the gate only
+    decides how loudly it speaks.
+
+    MODES
+    -----
+    replace       what we did before: slot := drug. No gate, kept so old
+                  results stay reproducible.
+    tanh          slot := cls + tanh(g) * drug,  g starts at 0.
+                  Flamingo's form. Unbounded in principle, bounded in
+                  practice by tanh saturating at 1.
+    linear        slot := cls + g * drug,  g starts at 0.
+                  No squashing. Cleanest gradient, nothing stops it growing.
+    sigmoid       slot := (1-a) * cls + a * drug,  a = sigmoid(g), g = -6
+                  so a starts at 0.0025. An INTERPOLATION, not an addition.
+    tanh_per_dim  slot := cls + tanh(g) * drug with g a 512-vector of zeros.
+                  Lets the model route the drug into some dimensions of the
+                  summary and leave others alone.
+
+    WHY SIGMOID IS NOT JUST TANH WITH DIFFERENT ARITHMETIC
+    ------------------------------------------------------
+    The additive modes change the NORM of the slot. [CLS] and the drug vector
+    are both at 13.39, so at full strength their sum can reach 26.8, which is
+    twice what the transformer was pretrained to receive at any position. The
+    scale fix in DrugConditioner exists precisely to avoid that, and additive
+    gating quietly reintroduces it as the gate opens.
+
+    The sigmoid mode is a convex combination, so the result can never be
+    longer than 13.39. It trades expressiveness for staying in distribution.
+    Which matters more is an empirical question, which is why both are here.
+
+    GRADIENTS AT A CLOSED GATE
+    --------------------------
+    dL/dg          = dL/dslot . drug        nonzero, the gate moves at step 1
+    dL/dconditioner = dL/dslot . tanh(g) = 0  zero at step 1 ONLY
+
+    So the conditioner is unreachable for exactly one step and trains normally
+    after. Same self-starting behaviour as ControlNet. Warm-starting the
+    conditioner makes that first step more useful.
+    """
+
+    MODES = ("replace", "tanh", "linear", "sigmoid", "tanh_per_dim")
+
+    def __init__(self, mode="tanh", dim=EMBED_DIM):
+        super().__init__()
+        if mode not in self.MODES:
+            raise ValueError(f"unknown gate mode {mode!r}; expected one of {self.MODES}")
+        self.mode = mode
+
+        if mode == "replace":
+            self.raw = None
+        elif mode == "sigmoid":
+            # sigmoid(-6) = 0.0025, as close to shut as makes no difference
+            # while keeping a usable gradient.
+            self.raw = nn.Parameter(torch.full((1,), -6.0))
+        elif mode == "tanh_per_dim":
+            self.raw = nn.Parameter(torch.zeros(dim))
+        else:
+            self.raw = nn.Parameter(torch.zeros(1))
+
+    def strength(self):
+        """The effective gate, for logging. A scalar, or the mean per-dim gate."""
+        if self.mode == "replace":
+            return 1.0
+        with torch.no_grad():
+            if self.mode == "linear":
+                g = self.raw
+            elif self.mode == "sigmoid":
+                g = torch.sigmoid(self.raw)
+            else:
+                g = torch.tanh(self.raw)
+            return float(g.mean())
+
+    def set_strength(self, value):
+        """Force the effective gate to `value`, for sweeping it without training.
+
+        Inverts whichever activation this mode uses, so a sweep over `value`
+        means the same thing in every mode and the curves are comparable.
+        """
+        if self.mode == "replace":
+            if value != 1.0:
+                raise ValueError("the replace mode has no gate to set")
+            return
+        v = float(value)
+        with torch.no_grad():
+            if self.mode == "linear":
+                raw = v
+            elif self.mode == "sigmoid":
+                v = min(max(v, 1e-6), 1 - 1e-6)
+                raw = float(np.log(v / (1.0 - v)))
+            else:
+                v = min(max(v, -1 + 1e-6), 1 - 1e-6)
+                raw = float(np.arctanh(v))
+            self.raw.fill_(raw)
+
+    def forward(self, cls_slot, drug_vec):
+        """cls_slot, drug_vec: [batch, 512]. Returns the new position 0."""
+        drug_vec = drug_vec.to(cls_slot.dtype)
+
+        if self.mode == "replace":
+            return drug_vec
+
+        raw = self.raw.to(cls_slot.dtype)
+        if self.mode == "sigmoid":
+            a = torch.sigmoid(raw)
+            return (1.0 - a) * cls_slot + a * drug_vec
+        if self.mode == "linear":
+            return cls_slot + raw * drug_vec
+        return cls_slot + torch.tanh(raw) * drug_vec
+
+
+def forward_with_drug(model, input_ids, drug_vec, return_transformer_output=True,
+                      gate=None):
     """Run EpiAgent with `drug_vec` substituted into position 0.
 
     model:     a frozen EpiAgent (from scripts/zeroshot_embed.py build_model)
@@ -279,8 +412,15 @@ def forward_with_drug(model, input_ids, drug_vec, return_transformer_output=True
             )
         # THE ONE CHANGED LINE. Replace, do not add. Cast because the
         # conditioner runs in fp32 while the model runs in fp16.
+        #
+        # With a gate, the slot is a mix of EpiAgent's own [CLS] and the drug
+        # instead, and a gate at its initial value leaves [CLS] untouched.
+        # See DrugGate.
         ccre_embeddings = ccre_embeddings.clone()
-        ccre_embeddings[:, 0, :] = drug_vec.to(ccre_embeddings.dtype)
+        if gate is None:
+            ccre_embeddings[:, 0, :] = drug_vec.to(ccre_embeddings.dtype)
+        else:
+            ccre_embeddings[:, 0, :] = gate(ccre_embeddings[:, 0, :].clone(), drug_vec)
 
     rank_indices = (torch.arange(input_ids.shape[1], device=input_ids.device)
                     .unsqueeze(0).expand_as(input_ids))
