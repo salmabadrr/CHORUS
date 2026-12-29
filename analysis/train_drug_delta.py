@@ -120,8 +120,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True, help="a results/zeroshot_* directory")
     ap.add_argument("--split", required=True, help="the split CSV")
-    ap.add_argument("--epochs", type=int, default=400)
+    ap.add_argument("--epochs", type=int, default=400,
+                    help="the MOST epochs to run; early stopping usually ends sooner")
     ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=0.0,
+                    help="pulls the weights toward zero; another brake on overfitting")
+    ap.add_argument("--patience", type=int, default=25,
+                    help="stop after this many epochs with no improvement on val")
     ap.add_argument("--seeds", type=int, default=5,
                     help="reruns with different inits, as in test 6")
     args = ap.parse_args()
@@ -154,7 +159,10 @@ def main():
         return x, y
 
     xtr, ytr = tensors("train")
+    xval, yval = tensors("val")
     xte, yte = tensors("test")
+    if len(yval) == 0:
+        raise SystemExit("no val conditions; early stopping needs them")
     if len(yte) == 0:
         raise SystemExit("no test conditions; check the split file")
 
@@ -166,22 +174,41 @@ def main():
                             len(yte), axis=0)
     base = report("mean effect", mean_effect, yte.numpy())
 
-    print(f"\nMODEL  ({args.seeds} seeds)")
-    scores = []
+    print(f"\nMODEL  ({args.seeds} seeds, early stopping on {len(yval)} val conditions)")
+    scores, stops = [], []
     for seed in range(args.seeds):
         torch.manual_seed(seed)
         model = dc.DrugConditioner(seed=seed)
-        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
-        for _ in range(args.epochs):
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr,
+                               weight_decay=args.weight_decay)
+
+        # Keep the weights from the epoch that was best on VAL, not the last
+        # epoch. The test set is never consulted while choosing.
+        best_val, best_epoch = float("inf"), 0
+        best_state = {k: v.clone() for k, v in model.state_dict().items()}
+
+        for epoch in range(1, args.epochs + 1):
             opt.zero_grad()
-            loss = torch.nn.functional.mse_loss(model(xtr), ytr)
-            loss.backward()
+            torch.nn.functional.mse_loss(model(xtr), ytr).backward()
             opt.step()
+
+            with torch.no_grad():
+                val = float(torch.nn.functional.mse_loss(model(xval), yval))
+            if val < best_val - 1e-7:
+                best_val, best_epoch = val, epoch
+                best_state = {k: v.clone() for k, v in model.state_dict().items()}
+            elif epoch - best_epoch >= args.patience:
+                break
+
+        model.load_state_dict(best_state)
+        stops.append(best_epoch)
         with torch.no_grad():
             pred = model(xte).numpy()
-        scores.append(report(f"seed {seed}", pred, yte.numpy()))
+        scores.append(report(f"seed {seed} (ep {best_epoch:>3})", pred, yte.numpy()))
 
     scores = np.array(scores)
+    print(f"\n  best epoch was {int(np.mean(stops))} on average "
+          f"(range {min(stops)}-{max(stops)}, ceiling {args.epochs})")
     print("\n" + "=" * 62)
     print(f"  model        r = {scores.mean():+.4f} +/- {scores.std():.4f}")
     print(f"  mean effect  r = {base:+.4f}")
