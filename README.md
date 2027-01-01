@@ -25,17 +25,21 @@ DOGMA-plex (GEO accession GSE309834), a public single-cell drug-perturbation
 screen.
 
 After preprocessing, the ATAC side gives **297,448 cells** across 28 libraries
-and 2 donors, covering **289 compounds at 4 doses** (1,092 compound x dose
+and 2 donors, covering **287 compounds at 4 doses** (1,092 compound x dose
 combinations). Treatment arms: 287,323 treated cells (96.6%), 5,570 Vehicle
 controls (1.9%) and 4,555 unstimulated controls (1.5%).
 
 ## Repository
 
 ```
-src/preprocessing/   download, cell selection and ATAC tokenization scripts (current)
-src/                 models, training, evaluation (planned)
-configs/             paths and parameters (planned)
-docs/                notes and results (planned)
+epiagent/                    the chromatin arm: EpiAgent plus drug conditioning
+  src/drug_conditioning.py   the conditioning module (imported by everything)
+  src/compat/                flash_attn shim so EpiAgent imports without it
+  src/preprocessing/         download, cell selection, ATAC tokenization
+  scripts/                   pipeline steps that produce data
+  analysis/                  the six experiments and measurements
+  docs/                      notes and results
+unicure/                     the transcriptomic arm (planned)
 ```
 
 Raw data is kept outside the repository. 

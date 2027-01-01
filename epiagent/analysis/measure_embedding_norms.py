@@ -45,7 +45,7 @@ def main():
         print(f"  L2 sd       {norms.std().item():.4f}")
         print(f"  min / max   {norms.min().item():.4f} / {norms.max().item():.4f}")
         print(f"  median      {norms.median().item():.4f}")
-        # The first 20k rows are what analysis/test_drug_conditioning.py reads,
+        # The first 20k rows are the subset the earlier sanity tests read,
         # so printing them here lets the two scripts be compared directly.
         head = norms[:20000]
         print(f"  first 20k   {head.mean().item():.4f} +/- {head.std().item():.4f}")
