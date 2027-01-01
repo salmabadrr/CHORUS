@@ -7,7 +7,7 @@ measured by a script in `analysis/`, and the script is named next to it.
 
 ### Repository layout
 
-![epiagent repository structure](figures/repo-structure.png)
+![epiagent repository structure](../repo-structure.png)
 
 ### Data flow
 
