@@ -1,0 +1,27 @@
+# CHORUS, ATAC arm.
+# Install into a fresh virtual environment:  pip install -r requirements.txt
+
+torch>=2.0.1
+transformers>=4.30.0
+
+numpy>=1.24
+pandas>=2.0
+scipy>=1.10
+scikit-learn>=1.3
+
+# reads the Uni-Mol parquet file
+pyarrow>=12.0
+
+# single-cell file formats
+anndata>=0.9
+h5py>=3.8
+
+
+# Two things are missing on purpose:
+#
+# flash-attn
+#   Do not install it. It needs a newer GPU than ours, and EpiAgent imports
+#   it anyway, so src/compat/flash_attn/ stands in for it.
+#
+# EpiAgent
+#   Installed from its own repository, not from pip. See the README.
